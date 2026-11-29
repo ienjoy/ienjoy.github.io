@@ -828,19 +828,44 @@ dL/dW_Q, dL/dW_K, dL/dW_V, dL/dW_O, dL/dW_1, dL/dW_2, dL/dE, dL/dPosEmb, ...
 <p>——log-sum-exp 的导数恰好就是 softmax 本身。</p>
 <p>两项相加：</p>
 <p>$$\boxed{\dfrac{\partial L}{\partial z_i}=p_i-y_i}$$</p>
-<h4>6.2.3 求导方法二：链式法则 + softmax 的雅可比矩阵</h4>
-<p>不先化简、老老实实走链式法则，也能得到同一个结果，而且能看出&quot;为什么框架要把两者合成一个算子&quot;。</p>
-<p><strong>softmax 的导数</strong>（雅可比矩阵 Jacobian：每个输出对每个输入的偏导排成的矩阵）。用商的求导法则：</p>
+<h4>6.2.3 求导方法二：链式法则，一段一段求</h4>
+<p><strong>先理清谁依赖谁</strong>：</p>
+<p>$$z_0,\dots,z_{V-1}\ \xrightarrow{\ \text{softmax}\ }\ p_0,\dots,p_{V-1}\ \xrightarrow{\ \text{取正确那一个}\ }\ L=-\log p_c$$</p>
 <ul>
-<li>$k=i$ 时：$\dfrac{\partial p_i}{\partial z_i}=p_i(1-p_i)$</li>
-<li>$k\ne i$ 时：$\dfrac{\partial p_k}{\partial z_i}=-p_kp_i$</li>
+<li>$L$ 只直接依赖<strong>一个</strong>概率 $p_c$（$y$ 是 one-hot，其余 $p_k$ 在 $L$ 里系数都是 0）；</li>
+<li>但 $p_c$ 依赖<strong>所有</strong> $z$：它的分母 $S=\sum_j e^{z_j}$ 里含有每一个 $z_j$。</li>
 </ul>
-<p>合起来写成 $\dfrac{\partial p_k}{\partial z_i}=p_k(\delta_{ki}-p_i)$，其中 $\delta_{ki}$（Kronecker delta）在 $k=i$ 时为 1，否则为 0。</p>
-<p><strong>交叉熵对概率的导数</strong>：$\dfrac{\partial L}{\partial p_k}=-\dfrac{y_k}{p_k}$</p>
-<p><strong>链式法则</strong>（$z_i$ 会通过所有 $p_k$ 影响 $L$，所以要对 $k$ 求和）：</p>
-<p>$$\frac{\partial L}{\partial z_i}=\sum_k\frac{\partial L}{\partial p_k}\frac{\partial p_k}{\partial z_i}=\sum_k\left(-\frac{y_k}{p_k}\right)p_k(\delta_{ki}-p_i)=-\sum_k y_k\delta_{ki}+p_i\sum_k y_k=-y_i+p_i$$</p>
-<p>最后一步用了 $\sum_k y_k=1$。</p>
-<p><strong>观察</strong>：中间的 $p_k$ 上下约掉了。如果分开计算，要先算 $-y_k/p_k$（$p_k$ 很小时数值会爆）再乘一个 $V\times V$ 的雅可比矩阵；合并后只需要 $p-y$ 一次减法。这就是 PyTorch 的 <code>cross_entropy</code> 直接吃 logits、内部把 log-softmax 和 NLL 融合在一起的原因——既省计算，数值上也更稳定。</p>
+<p>所以任何一个 $z_i$ 变化，都会经过分母影响 $p_c$、进而影响 $L$。链式法则只有两段：</p>
+<p>$$\frac{\partial L}{\partial z_i}=\frac{\partial L}{\partial p_c}\cdot\frac{\partial p_c}{\partial z_i}$$</p>
+<p><strong>第 1 段</strong>：$L=-\log p_c$，用 $(\ln x)'=\dfrac1x$：</p>
+<p>$$\frac{\partial L}{\partial p_c}=-\frac{1}{p_c}$$</p>
+<p><strong>第 2 段（重点）</strong>：把 $p_c$ 写成分式 $p_c=\dfrac{e^{z_c}}{S}$。先准备一个小结论：$S$ 对 $z_i$ 求导时，求和里只有 $e^{z_i}$ 这一项含 $z_i$，其余都是常数，所以 $\dfrac{\partial S}{\partial z_i}=e^{z_i}$（用了 $(e^x)'=e^x$）。</p>
+<p>再用商的求导法则 $\left(\dfrac uv\right)'=\dfrac{u'v-uv'}{v^2}$（这里 $u=e^{z_c}$，$v=S$），分两种情况：</p>
+<p><strong>情况 A：$i=c$</strong>（对正确词自己的分数求导）——分子、分母都含 $z_c$，$u'=e^{z_c}$，$v'=e^{z_c}$：</p>
+<p>$$\frac{\partial p_c}{\partial z_c}=\frac{e^{z_c}S-e^{z_c}e^{z_c}}{S^2}=\frac{e^{z_c}}{S}-\left(\frac{e^{z_c}}{S}\right)^2=p_c(1-p_c)$$</p>
+<p><strong>情况 B：$i\ne c$</strong>（对别的词的分数求导）——分子不含 $z_i$，只有分母含，$u'=0$，$v'=e^{z_i}$：</p>
+<p>$$\frac{\partial p_c}{\partial z_i}=\frac{0\cdot S-e^{z_c}e^{z_i}}{S^2}=-\frac{e^{z_c}}{S}\cdot\frac{e^{z_i}}{S}=-p_c\,p_i$$</p>
+<p>直觉：A 是&quot;抬高正确词自己的分数，$p_c$ 变大&quot;；B 是&quot;抬高别的词的分数，分母变大，$p_c$ 被稀释变小&quot;，所以带负号。</p>
+<p><strong>两段相乘</strong>：</p>
+<ul>
+<li>情况 A：$\dfrac{\partial L}{\partial z_c}=-\dfrac1{p_c}\cdot p_c(1-p_c)=p_c-1$</li>
+<li>情况 B：$\dfrac{\partial L}{\partial z_i}=-\dfrac1{p_c}\cdot(-p_c\,p_i)=p_i$</li>
+</ul>
+<p>两种情况里 $p_c$ 都和第 1 段的 $1/p_c$ 正好约掉。合起来就是&quot;$i=c$ 时减 1，否则不减&quot;——这正是减去 one-hot 向量的第 $i$ 位 $y_i$：</p>
+<p>$$\frac{\partial L}{\partial z_i}=p_i-y_i$$</p>
+<p>用下面 6.2.4 的小例子核对：情况 A 是 $p_0-1=0.5170-1=-0.4830$，情况 B 是 $p_1=0.1409$，和直接套 $p-y$ 的结果一致。</p>
+<p><strong>观察</strong>：$p_c$ 和 $1/p_c$ 相互约掉，这一点在工程上很重要。如果把 softmax 和交叉熵分开算，要先算 $-1/p_c$——$p_c$ 很小时这个数会非常大，数值容易溢出；合在一起只需要一次减法 $p-y$。这就是 PyTorch 的 <code>cross_entropy</code> 直接吃 logits、内部把 log-softmax 和 NLL 融合成一个算子的原因——既省计算，数值上也更稳定。</p>
+<blockquote>
+<p><strong>补充：情况 A、B 合起来就是 softmax 的雅可比矩阵</strong></p>
+<p>softmax 有 $V$ 个输入、$V$ 个输出。把<strong>每个输出对每个输入</strong>的偏导排成一张 $V\times V$ 的表，就叫雅可比矩阵（Jacobian matrix）。以 3 个词为例（第 $k$ 行是 $p_k$，第 $i$ 列是对 $z_i$ 求导）：</p>
+<p>$$\begin{bmatrix}p_0(1-p_0)&amp;-p_0p_1&amp;-p_0p_2\\-p_1p_0&amp;p_1(1-p_1)&amp;-p_1p_2\\-p_2p_0&amp;-p_2p_1&amp;p_2(1-p_2)\end{bmatrix}$$</p>
+<p>对角线（$k=i$）就是情况 A，非对角线（$k\ne i$）就是情况 B。常见的紧凑写法 $\dfrac{\partial p_k}{\partial z_i}=p_k(\delta_{ki}-p_i)$ 只是把这张表压成一行公式，$\delta_{ki}$（Kronecker delta）在 $k=i$ 时为 1、否则为 0。</p>
+<p>上面的推导没提这个名字，是因为 $y$ 是 one-hot，$L$ 只依赖 $p_c$，<strong>整张表只用到第 $c$ 行</strong>，逐个元素算出来就够了。这个名字在两种场合有用：</p>
+<ul>
+<li><strong>$y$ 不是 one-hot 时</strong>（例如标签平滑 label smoothing），$L=-\sum_k y_k\log p_k$ 依赖所有 $p_k$，要用整张表：$\dfrac{\partial L}{\partial z_i}=\sum_k\left(-\dfrac{y_k}{p_k}\right)p_k(\delta_{ki}-p_i)=-y_i+p_i\sum_k y_k=p_i-y_i$——只要 $\sum_k y_k=1$，结论不变。</li>
+<li><strong>对照代码时</strong>：自动求导（PyTorch autograd）的反向传播，本质就是拿上游梯度逐层去乘每一层的雅可比矩阵，叫向量-雅可比积（vector-Jacobian product）。后文注意力里 softmax 的反向公式 $ds_j=\alpha_j\big(d\alpha_j-\sum_k\alpha_k\,d\alpha_k\big)$，就是拿上游梯度去乘这个雅可比矩阵的结果；&quot;只看得见一个元素的 softmax 导数恒为 0&quot;那个边界情况也是从这里来的（$V=1$ 时这张表只剩一个元素 $p_0(1-p_0)=1\times0=0$）。</li>
+</ul>
+</blockquote>
 <h4>6.2.4 小例子与直觉</h4>
 <p><strong>小例子</strong>（词表只有 4 个词，方便手算）：logits $=[1.5, 0.2, -0.3, 0.8]$，target 是第 0 个词。</p>
 <p>$$p=\text{softmax}([1.5,0.2,-0.3,0.8]) \approx [0.5170,\ 0.1409,\ 0.0855,\ 0.2567]$$</p>
