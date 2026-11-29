@@ -1357,6 +1357,106 @@ W ← W - lr × (梯度的某种处理结果)
 <p>求和的来源就是 9.0 节的&quot;分支相加&quot;规则：同一份权重被 batch 里所有 token 位置共同使用，等价于设想每个位置各用一份副本 $W^{(b,t)}$、最后令所有副本相等，多元链式法则要求把这 $B\times S$ 条分支的梯度加起来。</p>
 <p>相对地，激活/输入的梯度不需要像共享权重那样统一压缩掉 batch/序列维度，但一个激活节点仍然要把计算图里<strong>所有用到它的分支</strong>的梯度累加起来。这里有两件不同的事需要分清楚：线性层、RMSNorm、SwiGLU 这类操作<strong>不产生跨 token 依赖</strong>——每个 token 位置的计算互不影响，可以&quot;各自独立地往前传&quot;；但同一个 token <strong>内部</strong>仍然可能有多条分支需要相加（比如 SwiGLU 的 gate/up 两条支路，见 9.5.2，这和&quot;跨 token&quot;无关，是同一个 token 内的分支相加）。在本文列出的这几个模块里，<strong>只有 Attention 直接混合不同 token 位置</strong>：一个位置 $j$ 的 $K_j,V_j$ 会被多个后续 query token 共同使用，梯度要跨 query 位置累加（9.5.4 小节会具体展开）。（这里限定在本文描述的标准 decoder-only 主干内——序列级损失、跨 token 正则项、MoE 路由辅助损失这类额外设计也可能引入跨 token 依赖，但不在本文讨论范围内，LLaMA-3 8B 这条标准反向链路不受影响。）</p>
 </blockquote>
+<h4>9.2.5 往下走之前：反向传播的几块&quot;积木&quot;</h4>
+<p>从 $p-y$ 往下，后面各节看起来公式很多，其实只是在反复套用几块&quot;积木&quot;——每块的求导规则推一次，整条网络都是在重复套用。本小节先把积木讲清楚，后面各节遇到时直接对照。</p>
+<p><strong>记号</strong>：本小节用 $dX$ 简写 $\dfrac{\partial L}{\partial X}$（$L$ 对 $X$ 的梯度，形状和 $X$ 完全一样；这里的 $d$ 不是&quot;微小变化量&quot;）。后文两种写法都会出现，指的是同一个东西。</p>
+<p><strong>每一层只做一件事</strong>：拿到&quot;$L$ 对我<strong>输出</strong>的梯度&quot;（上游梯度），算出&quot;$L$ 对我<strong>输入</strong>的梯度&quot;（继续往下传）和&quot;$L$ 对我<strong>权重</strong>的梯度&quot;（留下来更新权重）。$p-y$ 只是最顶上那一层的上游梯度，是唯一直接&quot;算出来&quot;的；往下每一层的上游梯度都是它后面那一层反向传下来的。</p>
+<h5>积木 1：线性层 $Y=XW+b$（最重要）</h5>
+<p>用一个很小的例子推：$x$ 是 $[1\times2]$，$W$ 是 $[2\times3]$，$b$ 和 $y$ 是 $[1\times3]$。把矩阵乘法展开成元素：</p>
+<p>$$y_1=x_1W_{11}+x_2W_{21}+b_1,\quad y_2=x_1W_{12}+x_2W_{22}+b_2,\quad y_3=x_1W_{13}+x_2W_{23}+b_3$$</p>
+<p>已知上游梯度 $dy=[dy_1,dy_2,dy_3]$，求三样东西：</p>
+<p><strong>① 对权重</strong>：$W_{12}$ 只出现在 $y_2$ 里，系数是 $x_1$，所以 $dW_{12}=x_1\,dy_2$。一般地 $dW_{ij}=x_i\,dy_j$，写成矩阵：</p>
+<p>$$dW=x^\top dy\qquad[2\times1]\cdot[1\times3]=[2\times3]\ \checkmark$$</p>
+<p><strong>② 对偏置</strong>：$b_j$ 只出现在 $y_j$ 里，系数是 1，所以 $db=dy$。（LLaMA-3 的线性层都<strong>不带 bias</strong>，这一条在本模型里用不到，列出来是为了和通用形式对齐。）</p>
+<p><strong>③ 对输入</strong>：$x_1$ <strong>同时出现在 $y_1,y_2,y_3$ 里</strong>（系数 $W_{11},W_{12},W_{13}$）——一个变量被用了多次，梯度要把各条路径加起来（9.0 节的&quot;分支相加&quot;）：$dx_1=W_{11}dy_1+W_{12}dy_2+W_{13}dy_3$，写成矩阵：</p>
+<p>$$dx=dy\,W^\top\qquad[1\times3]\cdot[3\times2]=[1\times2]\ \checkmark$$</p>
+<p><strong>记忆方法</strong>：不用背。$dW$ 必须和 $W$ 同形，$dx$ 必须和 $x$ 同形——把手上的 $x$、$dy$、$W$ 按形状能乘通的方式排，转置放哪里就自然确定了。</p>
+<p><strong>多个 token 时</strong>：$X$ 是 $[S\times d]$（每行一个 token），$dW=X^\top dY$ 这一次矩阵乘法<strong>自动把所有 token 位置的贡献加在一起</strong>（因为所有位置共用同一份 $W$）。</p>
+<p><strong>马上用一次</strong>：LM Head $\text{logits}=h_\text{final}\,U$（$U:[4096,128256]$，LLaMA-3 8B 不和 Embedding 共享权重），上游梯度就是 $p-y$，直接套积木 1：</p>
+<p>$$dh=(p-y)\,U^\top\ \ [1,4096],\qquad dU=h^\top(p-y)\ \ [4096,128256]$$</p>
+<p>$dh=\sum_j(p_j-y_j)\,u_j$（$u_j$ 是 $U$ 的第 $j$ 列，即第 $j$ 个词的向量）：对 $h$ 的修正方向是<strong>朝正确词的向量靠近、同时远离&quot;抢走概率&quot;的那些词</strong>，抢得越多推得越开。9.3 节就是把这一步写完整。</p>
+<h5>积木 2：逐元素函数 $a=f(z)$（SiLU 就是这种）</h5>
+<p>$a_i$ 只依赖 $z_i$，没有交叉，所以不用求和，各乘各的导数：</p>
+<p>$$dz=da\odot f'(z)\qquad(\odot\text{ 表示逐元素相乘})$$</p>
+<p>SiLU 的导数：$\text{SiLU}(x)=x\,\sigma(x)$（$\sigma$ 是 sigmoid），$\text{SiLU}'(x)=\sigma(x)\big(1+x(1-\sigma(x))\big)$。直觉：$x$ 很大时导数 $\approx1$，梯度原样通过；$x$ 很负时导数 $\approx0$，梯度基本被挡住。</p>
+<h5>积木 2′：逐元素相乘 $M=A\odot B$（SwiGLU 的门控）</h5>
+<p>$M_i=A_iB_i$，对 $A_i$ 求导系数是 $B_i$，对 $B_i$ 求导系数是 $A_i$——反向就是&quot;交换两个因子&quot;：</p>
+<p>$$dA=dM\odot B,\qquad dB=dM\odot A$$</p>
+<h5>积木 3：softmax $p=\text{softmax}(s)$</h5>
+<p>9.2.3 节的情况 A、B 合起来，就是 softmax 的雅可比矩阵。当 $L$ 依赖<strong>所有</strong> $p_k$（每个 $p_k$ 都带着自己的上游梯度 $dp_k$）时，对某个 $s_j$ 求导要把所有 $p_k$ 经过 $s_j$ 的路径加起来：</p>
+<p>$$ds_j=\underbrace{dp_j\,p_j(1-p_j)}_{\text{情况 A：}k=j}+\underbrace{\sum_{k\ne j}dp_k(-p_kp_j)}_{\text{情况 B：}k\ne j}=p_j\Big(dp_j-\sum_kp_k\,dp_k\Big)$$</p>
+<p><strong>自检</strong>：交叉熵里只有 $dp_c=-1/p_c$、其余 $dp_k=0$，于是 $\sum_kp_kdp_k=-1$，代入得 $ds_c=p_c(-1/p_c+1)=p_c-1$，$ds_j=p_j$（$j\ne c$）——正好是 $p-y$。所以 $p-y$ 只是这个通用公式在 one-hot 情况下的特例。注意力里的 softmax 没有 one-hot，要用的就是这个通用公式。</p>
+<h5>积木 4：分支与残差 $y=x+F(x)$</h5>
+<p>$x$ 走了两条路（直连 + 经过 $F$），按分支相加：$dx=dy+(dy\text{ 经过 }F\text{ 反向传回来的那一份})$。直连那条路的系数恒为 1，梯度至少能原样传下去一份——这是深层网络能训练起来的关键（9.5.1 节）。</p>
+<p>（RMSNorm 是第五块积木，推导见 9.4 节。）</p>
+<h5>用积木拼出 SwiGLU：积木 1 → 2′ → 2 → 1</h5>
+<p>前向（$\hat u$ 是 $\text{Norm}_2$ 的输出；$U$ 沿用 9.5.2 节的记法，是 up 投影的<strong>输出激活</strong>，不是 LM Head 的权重 $U$）：</p>
+<p>$$G=\hat uW_\text{gate},\quad U=\hat uW_\text{up}\ \ [1,14336],\quad M=\text{SiLU}(G)\odot U,\quad Y=MW_\text{down}\ \ [1,4096]$$</p>
+<p>反向把顺序倒过来，每步套一块积木：</p>
+<p>$$dW_\text{down}=M^\top dY,\quad dM=dY\,W_\text{down}^\top\qquad\text{（积木 1）}$$</p>
+<p>$$d\,\text{SiLU}(G)=dM\odot U,\quad dU=dM\odot\text{SiLU}(G)\qquad\text{（积木 2′）}$$</p>
+<p>$$dG=d\,\text{SiLU}(G)\odot\text{SiLU}'(G)\qquad\text{（积木 2）}$$</p>
+<p>$$dW_\text{gate}=\hat u^\top dG,\quad dW_\text{up}=\hat u^\top dU,\quad d\hat u=dG\,W_\text{gate}^\top+dU\,W_\text{up}^\top\qquad\text{（积木 1 + 积木 4）}$$</p>
+<p>最后一步是两项相加，因为 $\hat u$ 同时被拿去算 gate 和 up 两条支路——这就是 SwiGLU 比 GPT-3 的 GELU FFN 多出来的&quot;分支相加&quot;。完整推导见 9.5.2 节。</p>
+<h5>用积木拼出注意力：唯一需要积木 3 的地方</h5>
+<p>单个 Q head、第 $i$ 个 query，前向（先不管 RoPE 和 GQA）：</p>
+<p>$$\text{①}\ q_i=\hat x_iW_Q,\ k_j=\hat x_jW_K,\ v_j=\hat x_jW_V\quad\text{②}\ s_{ij}=\frac{q_i\cdot k_j}{\sqrt d}\quad\text{③}\ \alpha_i=\text{softmax}(s_i)\ (j\le i)\quad\text{④}\ o_i=\sum_j\alpha_{ij}v_j$$</p>
+<p>（之后的 concat 和 $W_O$ 是积木 1。）反向从 $do_i$ 开始倒着走：</p>
+<ul>
+<li><strong>④ 加权求和</strong>：$o_i$ 对 $\alpha_{ij}$ 是线性的（系数向量 $v_j$），对 $v_j$ 也是线性的（系数 $\alpha_{ij}$）：$d\alpha_{ij}=do_i\cdot v_j$（点积，得一个数）；$dv_j=\sum_{i\ge j}\alpha_{ij}\,do_i$——$v_j$ 被所有能看到它的 query 用过，分支相加。</li>
+<li><strong>③ softmax</strong>：用积木 3，$ds_{ij}=\alpha_{ij}\big(d\alpha_{ij}-\sum_k\alpha_{ik}d\alpha_{ik}\big)$。</li>
+<li><strong>② 点积打分</strong>：$s_{ij}$ 对 $q_i$、$k_j$ 都是线性的：$dq_i=\sum_jds_{ij}\,k_j/\sqrt d$；$dk_j=\sum_{i\ge j}ds_{ij}\,q_i/\sqrt d$（又一次跨 query 的分支相加）。</li>
+<li><strong>① Q/K/V 投影</strong>：积木 1；$\hat x$ 同时被拿去算 Q、K、V，所以 $d\hat x=dQ\,W_Q^\top+dK\,W_K^\top+dV\,W_V^\top$。</li>
+</ul>
+<p><strong>LLaMA-3 多出来的两样，也都是已有积木</strong>：</p>
+<ul>
+<li><strong>RoPE</strong>：给 $q,k$ 乘一个旋转矩阵 $R$，本质是不带 bias 的积木 1，反向乘 $R^\top$（转置就是逆旋转），见 9.5.4 (f)。</li>
+<li><strong>GQA</strong>：一个 K/V head 被 4 个 Q head 共用，反向时 $dk_j,dv_j$ 还要再跨这 4 个 head 相加——积木 4 的分支相加，见 9.5.4 (b)(e)。</li>
+</ul>
+<p><strong>用 9.5.4 (c) 的 toy 数值核对</strong>（Q0）：$d\alpha=[1,0,-1,0]$，$\alpha=[0.647,0.157,0.038,0.157]$，$\sum\alpha\,d\alpha=0.609$，代入积木 3 得 $ds=[0.253,-0.096,-0.061,-0.096]$，和那里的结果一致 ✓（四项之和 $\approx0$，正是&quot;softmax 雅可比矩阵每一行之和为 0&quot;）。</p>
+<h5>小结：积木表</h5>
+<table>
+<thead>
+<tr>
+  <th>积木</th>
+  <th>前向</th>
+  <th>反向</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td>1 线性层</td>
+  <td>$Y=XW\ (+b)$</td>
+  <td>$dW=X^\top dY$，$dX=dY\,W^\top$</td>
+</tr>
+<tr>
+  <td>2 逐元素函数</td>
+  <td>$a=f(z)$</td>
+  <td>$dz=da\odot f'(z)$</td>
+</tr>
+<tr>
+  <td>2′ 逐元素相乘</td>
+  <td>$M=A\odot B$</td>
+  <td>$dA=dM\odot B$，$dB=dM\odot A$</td>
+</tr>
+<tr>
+  <td>3 softmax</td>
+  <td>$p=\text{softmax}(s)$</td>
+  <td>$ds=p\odot\big(dp-\sum p\,dp\big)$</td>
+</tr>
+<tr>
+  <td>4 分支 / 残差</td>
+  <td>一个变量被用了多次</td>
+  <td>各条路径的梯度相加</td>
+</tr>
+<tr>
+  <td>5 RMSNorm</td>
+  <td>归一化</td>
+  <td>见 9.4 节</td>
+</tr>
+</tbody>
+</table>
+<p>顺便也能看出&quot;反向约为前向 2 倍&quot;的来源：每个线性层前向只有 1 次矩阵乘法（$XW$），反向有 2 次（$X^\top dY$ 和 $dY\,W^\top$），而 Transformer 的计算量几乎全在线性层上（9.8 节）。</p>
 <hr />
 <h3>9.3 LM Head 反向</h3>
 <p>前向：$\text{logits} = h_\text{final} \cdot U,\quad U:[4096,\ 128256]$</p>
