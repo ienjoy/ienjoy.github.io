@@ -1283,11 +1283,42 @@ W ← W - lr × (梯度的某种处理结果)
 <p><strong>关键结果</strong>（softmax 和交叉熵放在一起求导会大幅简化）：</p>
 <p>$$\frac{\partial L}{\partial \text{logits}_i} = p_i - y_i$$</p>
 <p>也就是&quot;模型预测的概率分布&quot;减去&quot;真实分布（one-hot）&quot;。这是整条反向传播链路的<strong>起点信号</strong>，形状为 $[1,\ 128256]$。</p>
+<h4>9.2.1 记号与对数的底</h4>
+<p>下面把 logits 简写成 $z$（模型在 softmax 之前给词表里每个词打的原始分数，长度为词表大小 $\lvert V\rvert=128{,}256$），正确答案（target token）是第 $c$ 个词，于是 $p_\text{target}=p_c$，上面的损失就是 $L=-\log p_c$：模型给正确答案的概率越接近 1，$L$ 越接近 0；越接近 0，$L$ 越大、没有上限。这也叫负对数似然（Negative Log-Likelihood，NLL）。</p>
+<blockquote>
+<p><strong>对数的底</strong>：本文所有 $\log$ 都是<strong>以 $e$ 为底的自然对数 $\ln$</strong>，和 PyTorch <code>cross_entropy</code> 的实现一致，训练日志里的 loss 单位是 nat（自然对数下的信息量单位），困惑度（Perplexity）$=e^L$。下面推导里 $\log e^{z}=z$、$\dfrac{d\log p}{dp}=\dfrac1p$ 这两步都依赖底数是 $e$。若改用以 2 为底，$\log_2p=\ln p/\ln2$，loss 和梯度都整体乘以 $1/\ln2\approx1.4427$（单位变成 bit），梯度方向不变，效果只相当于把学习率放大约 1.44 倍。</p>
+</blockquote>
+<h4>9.2.2 求导方法一：先代入再化简（最快）</h4>
+<p>把 softmax 代进 $L$，利用 $\log(a/b)=\log a-\log b$：</p>
+<p>$$L=-\log\frac{e^{z_c}}{\sum_j e^{z_j}}=-z_c+\log\sum_j e^{z_j}$$</p>
+<p>现在 $L$ 只有两项，分别对任意一个 $z_i$ 求偏导：</p>
+<ul>
+<li>第一项 $-z_c$：当 $i=c$ 时导数是 $-1$，否则是 $0$，合起来正好是 $-y_i$。</li>
+<li>第二项 $\log\sum_j e^{z_j}$（叫 log-sum-exp）：链式法则，外层 $\log$ 求导得 $\dfrac{1}{\sum_j e^{z_j}}$，内层对 $z_i$ 求导只剩 $e^{z_i}$：</li>
+</ul>
+<p>$$\frac{\partial}{\partial z_i}\log\sum_j e^{z_j}=\frac{e^{z_i}}{\sum_j e^{z_j}}=p_i$$</p>
+<p>——log-sum-exp 的导数恰好就是 softmax 本身。</p>
+<p>两项相加：</p>
+<p>$$\boxed{\dfrac{\partial L}{\partial z_i}=p_i-y_i}$$</p>
+<h4>9.2.3 求导方法二：链式法则 + softmax 的雅可比矩阵</h4>
+<p>不先化简、老老实实走链式法则，也能得到同一个结果，而且能看出&quot;为什么框架要把两者合成一个算子&quot;。</p>
+<p><strong>softmax 的导数</strong>（雅可比矩阵 Jacobian：每个输出对每个输入的偏导排成的矩阵）。用商的求导法则：</p>
+<ul>
+<li>$k=i$ 时：$\dfrac{\partial p_i}{\partial z_i}=p_i(1-p_i)$</li>
+<li>$k\ne i$ 时：$\dfrac{\partial p_k}{\partial z_i}=-p_kp_i$</li>
+</ul>
+<p>合起来写成 $\dfrac{\partial p_k}{\partial z_i}=p_k(\delta_{ki}-p_i)$，其中 $\delta_{ki}$（Kronecker delta）在 $k=i$ 时为 1，否则为 0。</p>
+<p><strong>交叉熵对概率的导数</strong>：$\dfrac{\partial L}{\partial p_k}=-\dfrac{y_k}{p_k}$</p>
+<p><strong>链式法则</strong>（$z_i$ 会通过所有 $p_k$ 影响 $L$，所以要对 $k$ 求和）：</p>
+<p>$$\frac{\partial L}{\partial z_i}=\sum_k\frac{\partial L}{\partial p_k}\frac{\partial p_k}{\partial z_i}=\sum_k\left(-\frac{y_k}{p_k}\right)p_k(\delta_{ki}-p_i)=-\sum_k y_k\delta_{ki}+p_i\sum_k y_k=-y_i+p_i$$</p>
+<p>最后一步用了 $\sum_k y_k=1$。</p>
+<p><strong>观察</strong>：中间的 $p_k$ 上下约掉了。如果分开计算，要先算 $-y_k/p_k$（$p_k$ 很小时数值会爆）再乘一个 $V\times V$ 的雅可比矩阵；合并后只需要 $p-y$ 一次减法。这就是 PyTorch 的 <code>cross_entropy</code> 直接吃 logits、内部把 log-softmax 和 NLL 融合在一起的原因——既省计算，数值上也更稳定。</p>
+<h4>9.2.4 小例子与直觉</h4>
 <p><strong>小例子</strong>（词表只有 4 个词，方便手算）：假设 logits = $[2.0, 1.0, 0.1, 0.5]$，target 是第 0 个词。</p>
 <p>$$p = \text{softmax}([2.0,1.0,0.1,0.5]) \approx [0.575,\ 0.211,\ 0.086,\ 0.128]$$</p>
 <p>$$\frac{\partial L}{\partial \text{logits}} = p - [1,0,0,0] \approx [-0.425,\ 0.211,\ 0.086,\ 0.128]$$</p>
 <p><strong>校验</strong>：$p$ 四项之和应为 1（$0.575+0.211+0.086+0.128\approx1$ ✓），梯度四项之和应为 0（$-0.425+0.211+0.086+0.128\approx0$ ✓）——这两条是手算或写代码时最快发现算错的自检方式。</p>
-<p>直觉：正确 token 的梯度是负的（说明要&quot;调高&quot;它的 logit 才能降低 loss），其余 token 的梯度是正的（要&quot;调低&quot;）。</p>
+<p><strong>直觉</strong>：正确 token 的梯度是负的（说明要&quot;调高&quot;它的 logit 才能降低 loss），其余 token 的梯度是正的（要&quot;调低&quot;），压的力度正好等于它当前&quot;抢走&quot;的概率——抢得越多压得越狠。梯度之和恒为 0，是因为 $\sum p=1$、$\sum y=1$，相减为 0。</p>
 <p><strong>批次、序列维度与&quot;平均&quot;</strong>：上面为了手算方便只看了 1 个 token，也没有除以 token 数。真实训练里 logits 形状是 $[B,\ S,\ V]$（$B$=batch size，即一个 batch 里的<strong>序列条数</strong>；$S$=序列长度，即每条序列的 token 位置数）。相应地，下标 $b=1,\dots,B$ 指第几条序列，$t=1,\dots,S$ 指序列内第几个 <strong>token 位置</strong>（$t$ 沿用时间步的习惯记法，和 9.5.4 小节 $\sum_{t\ge j}$ 里的 $t$ 是同一个含义——query 所在的位置）；一对 $(b,t)$ 唯一确定一个 token 位置，整个 batch 共 $B\times S$ 个。loss 通常是对所有<strong>有效</strong> token（不含 padding）求平均。设有效 token 数为 $M$（因为 padding 的存在，$M\le B\times S$），则每个位置的梯度要多除一个 $M$：</p>
 <p>$$\frac{\partial L}{\partial \text{logits}_{b,t,i}} = \frac{p_{b,t,i}-y_{b,t,i}}{M}$$</p>
 <blockquote>

@@ -804,10 +804,49 @@ dL/dW_Q, dL/dW_K, dL/dW_V, dL/dW_O, dL/dW_1, dL/dW_2, dL/dE, dL/dPosEmb, ...
 <h3>6.2 起点：Loss 对 logits 的梯度</h3>
 <p>和本文第三节一致，交叉熵 + softmax 组合求导：</p>
 <p>$$\frac{\partial L}{\partial \text{logits}_i} = p_i - y_i, \qquad p=\text{softmax}(\text{logits})$$</p>
+<h4>6.2.1 损失函数的定义</h4>
+<p>下面把 logits 简写成 $z$（模型在 softmax 之前给词表里每个词打的原始分数，长度为词表大小 $|V|=50{,}257$），正确答案（target token）是第 $c$ 个词。</p>
+<p><strong>第一步：softmax（归一化指数函数）把分数变成概率</strong></p>
+<p>$$p_i=\frac{e^{z_i}}{\sum_{j}e^{z_j}}$$</p>
+<p><strong>第二步：交叉熵（Cross-Entropy）衡量预测分布和正确答案的距离</strong>。把正确答案写成 one-hot（独热编码）向量 $y$——只有第 $c$ 位是 1，其余都是 0：</p>
+<p>$$L=-\sum_i y_i\log p_i$$</p>
+<p>因为 $y$ 只有第 $c$ 位非零，求和只剩一项：</p>
+<p>$$L=-\log p_c$$</p>
+<p>也就是&quot;模型给正确答案的概率取负对数&quot;：$p_c\to1$ 时 $L\to0$；$p_c\to0$ 时 $L\to\infty$。这也叫负对数似然（Negative Log-Likelihood，NLL）。</p>
+<blockquote>
+<p><strong>对数的底</strong>：本文所有 $\log$ 都是<strong>以 $e$ 为底的自然对数 $\ln$</strong>，和 PyTorch <code>cross_entropy</code> 的实现一致，训练日志里的 loss 单位是 nat（自然对数下的信息量单位），困惑度（Perplexity）$=e^L$。下面推导里 $\log e^{z}=z$、$\dfrac{d\log p}{dp}=\dfrac1p$ 这两步都依赖底数是 $e$。若改用以 2 为底，$\log_2p=\ln p/\ln2$，loss 和梯度都整体乘以 $1/\ln2\approx1.4427$（单位变成 bit），梯度方向不变，效果只相当于把学习率放大约 1.44 倍。</p>
+</blockquote>
+<h4>6.2.2 求导方法一：先代入再化简（最快）</h4>
+<p>把 softmax 代进 $L$，利用 $\log(a/b)=\log a-\log b$：</p>
+<p>$$L=-\log\frac{e^{z_c}}{\sum_j e^{z_j}}=-z_c+\log\sum_j e^{z_j}$$</p>
+<p>现在 $L$ 只有两项，分别对任意一个 $z_i$ 求偏导：</p>
+<ul>
+<li>第一项 $-z_c$：当 $i=c$ 时导数是 $-1$，否则是 $0$，合起来正好是 $-y_i$。</li>
+<li>第二项 $\log\sum_j e^{z_j}$（叫 log-sum-exp）：链式法则，外层 $\log$ 求导得 $\dfrac{1}{\sum_j e^{z_j}}$，内层对 $z_i$ 求导只剩 $e^{z_i}$：</li>
+</ul>
+<p>$$\frac{\partial}{\partial z_i}\log\sum_j e^{z_j}=\frac{e^{z_i}}{\sum_j e^{z_j}}=p_i$$</p>
+<p>——log-sum-exp 的导数恰好就是 softmax 本身。</p>
+<p>两项相加：</p>
+<p>$$\boxed{\dfrac{\partial L}{\partial z_i}=p_i-y_i}$$</p>
+<h4>6.2.3 求导方法二：链式法则 + softmax 的雅可比矩阵</h4>
+<p>不先化简、老老实实走链式法则，也能得到同一个结果，而且能看出&quot;为什么框架要把两者合成一个算子&quot;。</p>
+<p><strong>softmax 的导数</strong>（雅可比矩阵 Jacobian：每个输出对每个输入的偏导排成的矩阵）。用商的求导法则：</p>
+<ul>
+<li>$k=i$ 时：$\dfrac{\partial p_i}{\partial z_i}=p_i(1-p_i)$</li>
+<li>$k\ne i$ 时：$\dfrac{\partial p_k}{\partial z_i}=-p_kp_i$</li>
+</ul>
+<p>合起来写成 $\dfrac{\partial p_k}{\partial z_i}=p_k(\delta_{ki}-p_i)$，其中 $\delta_{ki}$（Kronecker delta）在 $k=i$ 时为 1，否则为 0。</p>
+<p><strong>交叉熵对概率的导数</strong>：$\dfrac{\partial L}{\partial p_k}=-\dfrac{y_k}{p_k}$</p>
+<p><strong>链式法则</strong>（$z_i$ 会通过所有 $p_k$ 影响 $L$，所以要对 $k$ 求和）：</p>
+<p>$$\frac{\partial L}{\partial z_i}=\sum_k\frac{\partial L}{\partial p_k}\frac{\partial p_k}{\partial z_i}=\sum_k\left(-\frac{y_k}{p_k}\right)p_k(\delta_{ki}-p_i)=-\sum_k y_k\delta_{ki}+p_i\sum_k y_k=-y_i+p_i$$</p>
+<p>最后一步用了 $\sum_k y_k=1$。</p>
+<p><strong>观察</strong>：中间的 $p_k$ 上下约掉了。如果分开计算，要先算 $-y_k/p_k$（$p_k$ 很小时数值会爆）再乘一个 $V\times V$ 的雅可比矩阵；合并后只需要 $p-y$ 一次减法。这就是 PyTorch 的 <code>cross_entropy</code> 直接吃 logits、内部把 log-softmax 和 NLL 融合在一起的原因——既省计算，数值上也更稳定。</p>
+<h4>6.2.4 小例子与直觉</h4>
 <p><strong>小例子</strong>（词表只有 4 个词，方便手算）：logits $=[1.5, 0.2, -0.3, 0.8]$，target 是第 0 个词。</p>
 <p>$$p=\text{softmax}([1.5,0.2,-0.3,0.8]) \approx [0.5170,\ 0.1409,\ 0.0855,\ 0.2567]$$</p>
 <p>$$\frac{\partial L}{\partial \text{logits}} = p-[1,0,0,0] \approx [-0.4830,\ 0.1409,\ 0.0855,\ 0.2567]$$</p>
 <p><strong>校验</strong>：$p$ 之和 $=1$（$0.5170+0.1409+0.0855+0.2567=1.0001\approx1$ ✓，末位是舍入误差），梯度之和 $=0$（$-0.4830+0.1409+0.0855+0.2567=0.0001\approx0$ ✓）。</p>
+<p><strong>直觉</strong>：正确答案那一位梯度为负，梯度下降沿负梯度方向走，就会把正确词的分数往上推；其他词梯度为正，被往下压，压的力度正好等于它当前&quot;抢走&quot;的概率——抢得越多压得越狠。梯度之和恒为 0，是因为 $\sum p=1$、$\sum y=1$，相减为 0。</p>
 <p><strong>平均因子</strong>：上面的 $p-y$ 是单 token、未做平均时的梯度。PyTorch 的 <code>cross_entropy</code> 默认 <code>reduction=&quot;mean&quot;</code>，如果一个 batch 里有效 token 数是 $M$，实际梯度要多除一个 $M$：$\dfrac{\partial L}{\partial\text{logits}_{b,t}}=\dfrac{p_{b,t}-y_{b,t}}{M}$。<strong>这里第一次出现 $b,t$ 两个下标，先定义清楚</strong>：真实训练里 logits 是 $[B,S,V]$，$B$=batch size，即一个 batch 里的<strong>序列条数</strong>；$S$=序列长度，即每条序列的 token 位置数。下标 $b=1,\dots,B$ 指第几条序列，$t=1,\dots,S$ 指序列内第几个 <strong>token 位置</strong>（$t$ 沿用时间步的习惯记法）；一对 $(b,t)$ 唯一确定一个 token 位置，整个 batch 共 $B\times S$ 个，因为 padding 的存在 $M\le B\times S$。用 <code>reduction=&quot;sum&quot;</code> 时才不用除。这不改变梯度方向，只改变数值尺度，但下面各节的公式默认都按不除以 $M$ 的口径推导，实现时要留意。</p>
 <blockquote>
 <p><strong>记号约定</strong>：从这里开始，公式按&quot;单个 token&quot;（一行向量）推导，形状写成 $[1,12288]$ 之类，方便对照本文第三节。真实实现里所有量都还有 batch 和序列维度（$[B,S,\cdot]$），本文公式里这些量一律<strong>省略 $(b,t)$ 下标</strong>。</p>
