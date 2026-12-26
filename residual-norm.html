@@ -205,6 +205,36 @@
   }
   .callout strong { color: var(--yellow); }
 </style>
+<style>
+  /* 手机竖屏：宽表格在自身区域内左右滑动，长链接自动换行 */
+  @media (max-width: 680px) {
+    body { overflow-wrap: break-word; }
+    table { display: block; position: relative; overflow-x: auto; overflow-y: hidden; }
+    .katex-display { position: relative; overflow-y: hidden; }
+    /* 右边缘渐隐：提示右侧还有内容，滑到底后消失 */
+    .more-right {
+      -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent);
+      mask-image: linear-gradient(to right, #000 calc(100% - 40px), transparent);
+    }
+  }
+</style>
+<script>
+  (function () {
+    var sel = 'table, pre, .katex-display';
+    function mark(el) {
+      el.classList.toggle('more-right', el.scrollWidth - el.clientWidth - el.scrollLeft > 2);
+    }
+    function markAll() { document.querySelectorAll(sel).forEach(mark); }
+    window.addEventListener('load', function () {
+      markAll();
+      if (document.fonts && document.fonts.ready) document.fonts.ready.then(markAll);
+    });
+    window.addEventListener('resize', markAll);
+    document.addEventListener('scroll', function (e) {
+      if (e.target.matches && e.target.matches(sel)) mark(e.target);
+    }, { capture: true, passive: true });
+  })();
+</script>
 </head>
 <body>
 <div class="container">
