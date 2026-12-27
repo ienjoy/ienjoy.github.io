@@ -946,9 +946,26 @@ dL/dW_Q, dL/dW_K, dL/dW_V, dL/dW_O, dL/dW_1, dL/dW_2, dL/dE, dL/dPosEmb, ...
 <p>$$dh=(p-y)\,U^\top\ \ [1,12288],\qquad dU=h^\top(p-y)\ \ [12288,50257]$$</p>
 <p>$dh=\sum_j(p_j-y_j)\,u_j$（$u_j$ 是 $U$ 的第 $j$ 列，即第 $j$ 个词的向量）：对 $h$ 的修正方向是<strong>朝正确词的向量靠近、同时远离&quot;抢走概率&quot;的那些词</strong>，抢得越多推得越开。6.3 节就是把这一步写完整。</p>
 <h5>积木 2：逐元素函数 $a=f(z)$（GELU 就是这种）</h5>
-<p>$a_i$ 只依赖 $z_i$，没有交叉，所以不用求和，各乘各的导数：</p>
-<p>$$dz=da\odot f'(z)\qquad(\odot\text{ 表示逐元素相乘})$$</p>
-<p>GELU 的导数 $\text{GELU}'(x)=\Phi(x)+x\,\varphi(x)$（$\Phi,\varphi$ 是标准正态分布的累积分布函数和密度函数）。直觉：$x$ 很大时导数 $\approx1$，梯度原样通过；$x$ 很负时导数 $\approx0$，梯度基本被挡住。</p>
+<p><strong>它在做什么</strong>：GELU 把向量里的每个数<strong>单独</strong>处理，互不影响。可以想成一排各管各的阀门，每个阀门开多大，只由自己的 $z_i$ 决定：</p>
+<p>$$
+a_i=\text{GELU}(z_i)=z_i\cdot\Phi(z_i)
+$$</p>
+<p>$\Phi$ 是标准正态分布的累积分布函数，取值在 0 到 1 之间，相当于阀门的开度：$z$ 很大时接近 1，几乎全部放行；$z$ 很负时接近 0，几乎全部关掉。</p>
+<p><strong>反向在问什么</strong>：已知 $da_i$（$a_i$ 变一点，损失变多少），想求 $dz_i$（$z_i$ 变一点，损失变多少）。中间只差一个换算率：$z_i$ 变一点，$a_i$ 变多少。这就是导数 $f'(z_i)$，即曲线在该点的斜率。对整个向量写成：</p>
+<p>$$
+dz=da\odot f'(z)\qquad(\odot\text{ 表示逐元素相乘})
+$$</p>
+<p><strong>为什么是逐个相乘，不是矩阵乘法</strong>：线性层里每个输入影响所有输出，要把多条路径加起来，所以是矩阵乘法。这里 $z_i$ 只影响 $a_i$，只有一条路径，不用求和，各乘各的导数就行。</p>
+<p><strong>GELU 的导数</strong>：$z\cdot\Phi(z)$ 是两个都含 $z$ 的东西相乘，用乘积求导法则：</p>
+<p>$$
+\text{GELU}'(z)=\underbrace{\Phi(z)}_{\text{阀门当前的开度}}+\underbrace{z\,\varphi(z)}_{z\text{ 变化引起开度变化}}
+$$</p>
+<p>其中 $\varphi$ 是 $\Phi$ 的导数，也就是标准正态分布的密度函数（钟形曲线）。</p>
+<p><strong>用数字走一遍</strong>：设 $z=[1.0,\ -0.75,\ -4]$，上游梯度 $da=[2,\ 2,\ 2]$：</p>
+<table><thead><tr><th></th><th>$z=1.0$</th><th>$z=-0.75$</th><th>$z=-4$</th></tr></thead><tbody><tr><td>前向输出 $a$</td><td>0.841</td><td>-0.170</td><td>-0.0001</td></tr><tr><td>导数 $\text{GELU}'(z)$</td><td>1.083</td><td>0.0008</td><td>-0.0005</td></tr><tr><td>$dz=2\times$ 导数</td><td><strong>2.167</strong></td><td><strong>0.0015</strong></td><td><strong>-0.001</strong></td></tr></tbody></table>
+<p>上游给的梯度都是 2，结果却差很多：第一个基本通过，后两个几乎被挡住，但原因不同。$z=-4$ 是阀门基本关死；$z=-0.75$ 是正好在曲线的谷底附近，斜率约为 0，虽然输出并不是 0。<strong>决定梯度能否通过的是斜率，不是输出的大小。</strong></p>
+<p><strong>各区间的直觉</strong>：$z$ 很大时导数 $\approx1$，梯度原样通过；$z$ 很负时导数 $\approx0$，梯度基本被挡住。中间还有一段容易忽略：$z$ 小于约 $-0.75$ 后，导数是小的负数（最低约 $-0.13$，在 $z\approx-1.41$ 处），再往左才逐渐回到 0。在这一段，梯度不仅变小，方向还会反过来，因为曲线在谷底左侧是往下走的：$z$ 增大，输出反而减小。</p>
+<p><strong>对训练意味着什么</strong>：$dz$ 接着传给积木 1，算 $dW_1=\hat u^\top dz$。$dz_i$ 接近 0 时，$W_1$ 的第 $i$ 列从这个 token 几乎得不到梯度。也就是说，这次没有被激活的神经元，从这个 token 上基本学不到东西；换一个 token，被激活的可能就是另一批。另外，反向要用 $z$ 来算斜率，所以前向时 $z$ 必须存下来（见 7.1 节）。</p>
 <h5>积木 3：softmax $p=\text{softmax}(s)$</h5>
 <p>6.2.3 节的情况 A、B 合起来，就是 softmax 的雅可比矩阵。当 $L$ 依赖<strong>所有</strong> $p_k$（每个 $p_k$ 都带着自己的上游梯度 $dp_k$）时，对某个 $s_j$ 求导要把所有 $p_k$ 经过 $s_j$ 的路径加起来：</p>
 <p>$$ds_j=\underbrace{dp_j\,p_j(1-p_j)}_{\text{情况 A：}k=j}+\underbrace{\sum_{k\ne j}dp_k(-p_kp_j)}_{\text{情况 B：}k\ne j}=p_j\Big(dp_j-\sum_kp_k\,dp_k\Big)$$</p>
