@@ -147,7 +147,8 @@
   <a href="#sec4">四、乘上 Batch Size：真实训练规模</a>
   <a href="#sec5">五、FLOPs 与电能消耗的关系</a>
   <a href="#sec6">六、反向传播与训练机理</a>
-  <a href="#sec7">七、总结</a>
+  <a href="#sec7">七、存储资源：哪些值要存、占多少、怎么省</a>
+  <a href="#sec8">八、总结</a>
 </div>
 
 <hr />
@@ -1356,21 +1357,62 @@ print(&quot;dQ[0]（应为 [0,0]）:&quot;, torch.autograd.grad(out2[:, 0].sum()
 </code></pre>
 <hr />
 <h3>6.10 训练显存 vs 推理缓存</h3>
-<p>本文前五节（前向部分）没有涉及 KV Cache，这里按 GPT-3 的参数自己估算一下（标准 MHA，96 head、每头 128 维、96 层，FP16）：</p>
-<p>$$\text{每 token 每层：}\ 2\times96\times128\times2\text{ 字节}=49{,}152\text{ 字节}=48\text{ KiB}\ (1\text{KiB}=1024\text{ 字节})$$</p>
-<p>$$96\text{ 层：}\ 96\times48\text{ KiB}=4{,}608\text{ KiB}=4.5\text{ MiB/token}$$</p>
-<p>如果上下文长度按 2048 算（GPT-3 常见上下文长度）：$2048\times4.5\text{ MiB}=9{,}216\text{ MiB}=\textbf{9 GiB}$（二进制口径，恰好整除）；换算成十进制的 GB（$1\text{GB}=10^9$ 字节）约为 <strong>9.66 GB</strong>（batch=1，FP16）。GPT-3 没有 GQA，K/V head 数等于 Q head 数，所以这个数字比 LLaMA-3 同规模模型的 KV Cache 大得多；另外这是<strong>假设全部 96 层都用完整稠密因果注意力</strong>算出的上界——如果按 GPT-3 论文实际的稠密/稀疏交替架构，稀疏层的 KV Cache 未必需要保留全部历史位置，实际占用可能更低。</p>
 <p>推理和训练要保存的是两套不同的内存结构：</p>
-<ul>
-<li><strong>推理</strong>：参数 + 当前步临时激活 + 跨生成步骤保留的 KV Cache（上面估算的量）。</li>
-<li><strong>训练</strong>：参数 + 梯度 + 优化器状态 + 为反向传播保存或重算的激活（LayerNorm 的 $\hat x$、softmax 的 $\alpha$、GELU 的中间值等）。混合精度 + AdamW 大约每参数 12～18 字节（取决于是否保留 FP32 master weight、梯度精度等具体配置），是纯 FP16/BF16 权重的 6～9 倍，不含激活；具体倍数没有统一标准，取决于训练栈的实现。</li>
-</ul>
+<ul><li><strong>推理</strong>：参数 + 当前步临时激活 + 跨生成步骤保留的 KV Cache。</li><li><strong>训练</strong>：参数 + 梯度 + 优化器状态 + 为反向传播保存或重算的激活（LayerNorm 的 $\hat x$、softmax 的 $\alpha$、GELU 的中间值等）。</li></ul>
+<p>每一项具体占多少、可以怎么省，见第七章。</p>
 <hr />
 <h3>6.11 小结</h3>
 <blockquote>
 <p>GPT-3 的反向传播 = 交叉熵梯度 $p-y$ 从 logits 出发，经过 Unembedding、Final LayerNorm、96 层 Block（每层：残差直通 + GELU FFN 反向（单路径，无需分支相加）+ LayerNorm 反向（作为记忆类比可以说&quot;比 RMSNorm 多一项'减均值'耦合&quot;，但严格说两者用的标准化统计量本身不同，不是从 LayerNorm 公式里删掉一项就精确等于 RMSNorm，6.4 节有展开）+ 多头注意力反向（O 投影 → concat 拆分 → 对 V 加权求和反向【跨 query token 累加】→ softmax 反向【第一个 token 的边界情况：单元素 softmax 导数恒为 0】→ 对 Q、K 的梯度【K 同样跨 query token 累加，无需 GQA 也一样】→ Q/K/V 投影反向）+ 残差直通 + LayerNorm 反向），最终把梯度分别加回 Token Embedding 和 Position Embedding 两张表。核心仍是链式法则 + &quot;分支相加&quot;这条规则；GPT-3 没有 GQA、RoPE、SwiGLU 这些 LLaMA-3 特有的复杂度，&quot;跨 query token 的梯度累加&quot;这一条在稠密因果注意力、以及 GPT-3 实际使用的局部带状稀疏层里都会发生，和用不用 GQA 无关；但严格来说这不是&quot;因果&quot;这个词本身逻辑上保证的，而是取决于 attention mask 具体让哪些位置重叠（6.5.4 小节的范围说明有展开）。本文第四节里&quot;反向约为前向 2 倍&quot;这句话，来源正是 $6NT\approx2NT_\text{前向}+4NT_\text{反向}$ 这套近似估算。</p>
 </blockquote>
-<h2 id="sec7">七、总结</h2>
+<h2 id="sec7">七、存储资源：哪些值要存、占多少、怎么省</h2>
+<p>前面各章算的是"要做多少次运算"，这一章回答另一半问题：<strong>这些运算要占多少显存，哪些能省，拿什么去换。</strong> 权重和激活分别对应两种不同的存储压力：权重的大小固定，激活和 KV Cache 随 token 数增长。</p>
+<h3>7.1 判断规则与总表</h3>
+<p><strong>权重一直在；中间结果要不要存，看后面还有没有人用它。</strong></p>
+<ul><li><strong>训练</strong>时，"后面"指反向传播：反向公式里用到谁，就存谁。</li><li><strong>推理</strong>时，"后面"指生成后续的 token：只有 $K$ 和 $V$ 会被反复用到。</li></ul>
+<table><thead><tr><th>量</th><th>是什么</th><th>训练</th><th>推理</th></tr></thead><tbody><tr><td>$W_Q,W_K,W_V,W_O,W_1,W_2$</td><td>权重</td><td><strong>一直存</strong>，每步更新</td><td><strong>一直存</strong>，只读</td></tr><tr><td>Embedding 矩阵 $E$、位置矩阵 $P$</td><td>权重</td><td><strong>一直存</strong>，每步更新</td><td><strong>一直存</strong>，只读</td></tr><tr><td>token 编号</td><td>输入</td><td>存，反向要知道查表梯度落在 $E$ 的哪些行</td><td>查完表就不用了</td></tr><tr><td>查表得到的向量 $x_0$</td><td>中间结果</td><td>查表和相加的反向不需要它的数值；为后面 LayerNorm 的反向保留相关数值即可</td><td>丢</td></tr><tr><td>$\hat x$（第一个 LayerNorm 后，Q/K/V 的共同输入）</td><td>中间结果</td><td><strong>存</strong>，算 $dW_Q,dW_K,dW_V$</td><td>丢</td></tr><tr><td>$Q$</td><td>中间结果</td><td><strong>存</strong>，算 $dK$</td><td><strong>丢</strong></td></tr><tr><td>$K$</td><td>中间结果</td><td><strong>存</strong>，算 $dQ$</td><td><strong>存（KV Cache）</strong></td></tr><tr><td>$V$</td><td>中间结果</td><td><strong>存</strong>，算 $d\alpha$</td><td><strong>存（KV Cache）</strong></td></tr><tr><td>分数 $s_{ij}$（softmax 前）</td><td>中间结果</td><td>丢，softmax 反向只用 $\alpha$</td><td>丢</td></tr><tr><td>注意力权重 $\alpha_{ij}$（softmax 后）</td><td>中间结果</td><td><strong>存</strong>，算 $dV$ 和 $ds$（FlashAttention 不存，见 7.5）</td><td>丢</td></tr><tr><td>96 个 head 拼接后的输出</td><td>中间结果</td><td><strong>存</strong>，它是 $W_O$ 的输入，算 $dW_O$</td><td>丢</td></tr><tr><td>$W_O$ 的输出</td><td>中间结果</td><td>丢，后面是残差加法，反向不需要数值</td><td>丢</td></tr><tr><td>$\hat u$（第二个 LayerNorm 后，FFN 的输入）</td><td>中间结果</td><td><strong>存</strong>，算 $dW_1$</td><td>丢</td></tr><tr><td>$z=\hat uW_1+b_1$</td><td>中间结果</td><td><strong>存</strong>，算 $\text{GELU}'(z)$</td><td>丢</td></tr><tr><td>$a=\text{GELU}(z)$</td><td>中间结果</td><td><strong>存</strong>，它是 $W_2$ 的输入，算 $dW_2$</td><td>丢</td></tr></tbody></table>
+<p>训练中标"存"的中间结果，都是存到本层反向算完为止，下一个 batch 重新算。每一项为什么要存，依据都是 6.2.5 节那几块积木的反向公式。</p>
+<h3>7.2 训练账本（一）：随参数量固定的部分</h3>
+<table><thead><tr><th>存什么</th><th>每个参数占用</th><th>1750 亿参数合计</th><th>保留多久</th></tr></thead><tbody><tr><td>FP16 权重（前向、反向计算用）</td><td>2 字节</td><td>350 GB</td><td>一直在</td></tr><tr><td>FP32 主权重（精确更新用）</td><td>4 字节</td><td>700 GB</td><td>一直在</td></tr><tr><td>FP16 梯度</td><td>2 字节</td><td>350 GB</td><td>更新完即可清掉</td></tr><tr><td>Adam 一阶动量 $m$（梯度的滑动平均）</td><td>4 字节</td><td>700 GB</td><td>一直在</td></tr><tr><td>Adam 二阶动量 $v$（梯度平方的滑动平均）</td><td>4 字节</td><td>700 GB</td><td>一直在</td></tr><tr><td><strong>合计</strong></td><td><strong>16 字节</strong></td><td><strong>2.8 TB</strong></td><td></td></tr></tbody></table>
+<p>这是混合精度训练的一种典型配置，不是 GPT-3 论文披露的实际配置。视是否保留 FP32 主权重、梯度用什么精度等，常见范围大约是每参数 12～18 字节，即纯 FP16 权重的 6～9 倍。按 16 字节算，还没放任何激活，就需要至少 35 张 80 GB 的显卡。</p>
+<p><strong>旧权重不用另存一份。</strong> 更新是原地覆盖：$W\leftarrow W-\Delta W$，某一格从 0.50 改写成 0.49，0.50 不再保留。历史信息浓缩在 $m$ 和 $v$ 里。上表的 FP16 和 FP32 两份权重，是同一个 $W$ 的两种精度，不是新旧两个版本。</p>
+<h3>7.3 训练账本（二）：随 token 数增长的激活</h3>
+<p>以 $d=12288$ 为单位，数一数<strong>每个 token 在每一层</strong>要留下多少个数：</p>
+<table><thead><tr><th>激活</th><th>每 token 每层</th><th>1 条 2048-token 序列，96 层，FP16</th></tr></thead><tbody><tr><td>$\hat x$</td><td>$1d$</td><td>4.8 GB</td></tr><tr><td>$Q,K,V$</td><td>$3d$</td><td>14.5 GB</td></tr><tr><td>head 拼接后的输出</td><td>$1d$</td><td>4.8 GB</td></tr><tr><td>$\hat u$</td><td>$1d$</td><td>4.8 GB</td></tr><tr><td>$z$ 和 $\text{GELU}(z)$</td><td>$4d+4d=8d$</td><td>38.7 GB</td></tr><tr><td><strong>小计（不含 $\alpha$）</strong></td><td>$14d$</td><td><strong>67.6 GB</strong></td></tr><tr><td>$\alpha$（完整方阵）</td><td>$96\times2048=16d$</td><td><strong>77.3 GB</strong></td></tr><tr><td><strong>合计</strong></td><td>$30d$</td><td><strong>约 145 GB</strong></td></tr></tbody></table>
+<p>其中 $1d$ 对应的大小是：</p>
+<p>$$
+12288\times2048\times96\times2\text{ 字节}\approx4.83\text{ GB}
+$$</p>
+<p><strong>口径说明</strong>：这是理论估算，忽略了 LayerNorm 的标准差、dropout 掩码、logits 等小项；$\alpha$ 按 96 层全部稠密、存完整方阵计，未扣除因果掩码的一半，也没有考虑 GPT-3 实际使用的稀疏注意力层，所以是偏高的上界。</p>
+<p>从这张表能看出两件事：</p>
+<ul><li><strong>$\alpha$ 一项就超过其余激活的总和</strong>，而且它随序列长度 $S$ 按平方增长，其余各项只按一次方增长。序列越长，$\alpha$ 的问题越突出。</li><li>不算 $\alpha$ 的话，<strong>FFN 的两份 $4d$ 中间值占了一半以上</strong>（$8d/14d\approx57\%$），比 $Q,K,V$ 加起来还多。</li></ul>
+<p>放大到完整的 320 万 token batch，不含 $\alpha$ 的激活约为 $14\times78.6\text{ GB}\times96\approx106$ TB（78.6 GB 就是第二章算过的那一份 $[T,d]$ 张量）。这是全局等价总量，实际会拆到多张显卡，并用梯度累积分批处理，不会同时存在。</p>
+<p><strong>什么时候释放</strong>：反向从第 96 层往第 1 层走，某一层算完，它存的激活就可以释放。第 1 层存得最早、用得最晚。激活占用大约在前向结束时达到最高。</p>
+<h3>7.4 推理账本：权重 + KV Cache</h3>
+<p>推理没有反向传播，中间结果算完就能丢，唯一要跨步骤保留的是 KV Cache（键值缓存）。生成新 token 时，新的 $q$ 要和以前所有 token 的 $k$ 算分数，再对它们的 $v$ 加权求和，所以旧的 $K,V$ 会反复用到；旧的 $q$ 只用来算它自己那个位置的输出，算完就没用了。</p>
+<p>按 GPT-3 的参数估算（标准 MHA，96 head、每头 128 维、96 层，FP16）：</p>
+<p>$$
+\text{每 token 每层：}\ 2\times96\times128\times2\text{ 字节}=49{,}152\text{ 字节}=48\text{ KiB}\ (1\text{KiB}=1024\text{ 字节})
+$$</p>
+<p>$$
+96\text{ 层：}\ 96\times48\text{ KiB}=4{,}608\text{ KiB}=4.5\text{ MiB/token}
+$$</p>
+<p>上下文长度按 2048 算：$2048\times4.5\text{ MiB}=9{,}216\text{ MiB}=9\text{ GiB}$，换算成十进制约为 <strong>9.66 GB</strong>（batch=1）。GPT-3 没有 GQA，K/V head 数等于 Q head 数，所以每 token 的 KV Cache 比 LLaMA-3 这类用 GQA 的模型大得多。另外这是假设全部 96 层都用稠密因果注意力算出的上界，稀疏层未必需要保留全部历史位置。</p>
+<p>写成通用公式，每个因子都是一个可以下手优化的地方：</p>
+<p>$$
+\text{KV Cache}=2\times\text{层数}\times\text{KV 头数}\times\text{每头维度}\times\text{序列长度}\times\text{并发数}\times\text{每个数的字节数}
+$$</p>
+<table><thead><tr><th>项目</th><th>大小</th><th>随什么增长</th></tr></thead><tbody><tr><td>FP16 权重</td><td>350 GB</td><td>固定，所有请求共用一份</td></tr><tr><td>KV Cache，1 条序列</td><td>9.66 GB</td><td>每个请求各有一份</td></tr><tr><td>KV Cache，36 条并发</td><td>约 348 GB</td><td>与权重相当</td></tr></tbody></table>
+<p><strong>存储不只是"放不放得下"，还有"读得够不够快"。</strong> 逐 token 生成时，每生成一个 token 都要把 350 GB 权重完整读一遍，而单条序列的计算量只有约 $2N=3.5\times10^{11}$ 次浮点运算，也就是每读 1 字节只做约 1 次运算。以 H100 为例，FP16 算力约 990 TFLOP/s、显存带宽约 3.35 TB/s，每读 1 字节的时间足够做约 300 次运算。所以小并发生成时，瓶颈通常是显存带宽，不是算力。增加并发可以让多个请求分摊同一次权重读取，代价是 KV Cache 随并发数增长。</p>
+<h3>7.5 优化手段对照：省哪一项，拿什么换</h3>
+<p><strong>训练：</strong></p>
+<table><thead><tr><th>手段</th><th>省哪一项</th><th>做法与效果</th><th>代价</th></tr></thead><tbody><tr><td>FlashAttention</td><td>$\alpha$</td><td>不保存完整的 $\alpha$，反向时用 $Q,K$ 分块重算；上例省掉 77.3 GB</td><td>多一些运算，但显存读写减少，通常反而更快</td></tr><tr><td>梯度检查点（gradient checkpointing）</td><td>激活</td><td>只存每层的输入，反向走到哪层就重算哪层；上例不含 $\alpha$ 的 67.6 GB 降到约 5.5 GB</td><td>约多做一次前向，训练计算量约增加三分之一</td></tr><tr><td>混合精度</td><td>激活、计算用权重</td><td>用 FP16/BF16 代替 FP32，激活减半</td><td>数值范围或精度下降，FP16 需要配合 loss scaling（放大损失，防止梯度过小变成 0）</td></tr><tr><td>梯度累积</td><td>激活</td><td>大 batch 拆成小份依次计算，激活峰值按份数下降</td><td>每步耗时变长，权重和优化器状态不减</td></tr><tr><td>ZeRO（Zero Redundancy Optimizer，零冗余优化器）</td><td>优化器状态、梯度、权重</td><td>数据并行时每张卡不再各存一份完整的，而是各存一片</td><td>卡间通信增加</td></tr><tr><td>张量并行、流水线并行</td><td>单卡上的权重和激活</td><td>把矩阵或层切到不同显卡</td><td>卡间通信或等待，总量并没有减少</td></tr></tbody></table>
+<p>梯度检查点的 5.5 GB 由两部分组成：96 层的输入各一份（4.83 GB），加上正在重算的那一层的完整激活（约 0.70 GB）。</p>
+<p><strong>推理：</strong></p>
+<table><thead><tr><th>手段</th><th>省哪一项</th><th>做法与效果</th><th>代价</th></tr></thead><tbody><tr><td>权重量化</td><td>权重</td><td>FP16 降到 INT4，350 GB 约变成 88 GB，每个 token 要读的数据也随之减少</td><td>精度可能下降</td></tr><tr><td>KV Cache 量化</td><td>KV Cache</td><td>FP16 降到 INT8，9.66 GB 减半</td><td>精度可能下降</td></tr><tr><td>GQA（分组查询注意力）</td><td>KV Cache</td><td>几个 Q 头共用一组 K/V；若 96 组减到 12 组，9.66 GB 变成约 1.2 GB</td><td>要在训练时就定下结构，或另做转换训练；表达能力可能略降</td></tr><tr><td>滑动窗口、稀疏注意力</td><td>KV Cache</td><td>只保留最近一段或部分位置的 K/V</td><td>远处信息可能丢失</td></tr><tr><td>分页管理（如 vLLM 的 PagedAttention）</td><td>KV Cache 的浪费</td><td>按小块分配显存，不必为每个请求预留最大长度</td><td>管理更复杂；减少的是浪费，不是每个 token 的占用</td></tr><tr><td>前缀缓存</td><td>重复的 KV Cache 和重复计算</td><td>多个请求的开头相同时共用一份</td><td>只有前缀真的相同时才有效</td></tr></tbody></table>
+<p>这些手段归纳起来只有四条路：<strong>重算</strong>（用计算换存储）、<strong>降精度</strong>（用准确度换存储）、<strong>切分</strong>（用通信换单卡存储）、<strong>改结构</strong>（从源头少产生数据）。做优化时，先用 7.2～7.4 的账本找出最大的一项，再看这一项适合走哪条路。</p>
+<hr />
+<h2 id="sec8">八、总结</h2>
 <blockquote>
 <p><strong>GPT-3 拥有约 1750 亿参数（忽略若干小项、并假设 Embedding/Unembedding 权重共享后的近似核对），按完整 3.2M-token batch 折算，一个&quot;完整 batch 等效 step&quot;约需 $3.4 \times 10^{18}$ 次浮点运算（主导项近似，含线性层与注意力的 $S^2$ 项，前向+反向；训练早期 batch 从 32K 逐步爬升到 3.2M 时，实际 step 的 FLOPs 会明显更小），仅一份 $[T,d]$ 形状的激活张量（$T$ 取完整 global batch 的 320 万 token，是聚合/等价规模，不是单张 GPU 上实际同时保存的一整块张量）就需要 78.6GB 显存（一层完整的激活远不止这一份）——这是为什么它需要大规模 GPU 集群、数周到一个多月才能训练完成的根本原因（本文按 1024 张 V100 推算约 29 天，Patterson 论文按约 10,000 张 V100 估算约 15 天，两者都是估算配置，不是 OpenAI 公开的确切训练规模）。FLOPs 和电能之间的桥梁是硬件能效（FLOP/s per Watt）。按 V100 的官方峰值 125 TFLOP/s、300W 芯片 TDP 计算，得到一个理想化设备侧估算约 213 MWh（这不是严格数学下限——峰值算力和 TDP 都是规格表数字，不保证在同一工作点同时成立）；Patterson 等人论文给出的估算值是 1,287 MWh，约为这个估算的 6 倍——这个差距可以拆解成三项来解释：达成/峰值吞吐比（24.6 vs 125 TFLOP/s，约 5.08 倍，背后是显存带宽、通信、重算等因素共同造成、无法精确拆分占比）、功率统计边界不同（300W 芯片 TDP vs 论文 330W 系统平均功率，约 1.10 倍）、以及 PUE（约 1.10 倍）——三者相乘约 6.15 倍，和观察到的&quot;约 6 倍&quot;吻合，但其中 24.6 TFLOP/s（第一项的达成吞吐）和 330W（第二项的系统功率）都是 Patterson 论文针对同一个 GPT-3 训练配置给出的数字，不是可以脱离具体工作负载、各自独立存在的常数。1,287 MWh 本身是论文反推出的估算值，不是电表实测读数。推理虽然单次用电少，但只有在大规模、长期部署时，累计推理能耗才可能超过一次训练用电量，不是所有模型都必然如此。</strong></p>
 </blockquote>
